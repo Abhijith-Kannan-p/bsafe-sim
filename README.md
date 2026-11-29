@@ -26,6 +26,9 @@ Mark SASL_PASSWORD as a secret (masked).
 | SIM_CAP_KW | no | 380 | Starting grid power cap in kW |
 | SIM_CHAOS | no | 0.0 | 0 to 1: share of duplicate / late / garbled messages |
 | SIM_MAX_STEPS | no | 0 | 0 = run forever |
+| SIM_LOOP | no | false | true = replay the night again and again, one simulated day later each time |
+| SIM_LOOP_LINGER_MIN | no | 60 | Simulated minutes to keep running after the last bus leaves, before the next night starts |
+| SIM_START_DAY | no | (auto) | Simulated day to start on. Left empty, it is taken from the wall clock so a restarted simulator always starts later than any earlier run |
 | DEPOT_ID | no | D1 | Depot name inside events |
 
 If a setting is wrong the app logs every problem at once and exits with code 2.

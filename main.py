@@ -23,6 +23,7 @@ import os
 import signal
 import sys
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass
 from typing import Callable, Dict, List, Mapping, Optional, Protocol, Tuple
 
@@ -60,6 +61,9 @@ class Config:
     chaos_rate: float = 0.0            # 0..1 share of messy messages
     max_steps: int = 0                 # 0 = run until stopped
     depot_id: str = "D1"
+    loop_nights: bool = False          # replay the night again and again, clock moving forward
+    loop_linger_min: float = 60.0      # simulated minutes to keep going after the last bus leaves
+    start_day: int = -1                # -1 = pick from the wall clock (safe across restarts)
 
     @staticmethod
     def from_env(env: Mapping[str, str]) -> "Config":
@@ -107,7 +111,10 @@ class Config:
             autoplay=_bool(get("SIM_AUTOPLAY", "true")),
             chaos_rate=num("SIM_CHAOS", 0.0, 0.0, 1.0),
             max_steps=num("SIM_MAX_STEPS", 0, 0, 10**9, int),
-            depot_id=get("DEPOT_ID", "D1") or "D1")
+            depot_id=get("DEPOT_ID", "D1") or "D1",
+            loop_nights=_bool(get("SIM_LOOP", "false")),
+            loop_linger_min=num("SIM_LOOP_LINGER_MIN", 60, 0, 600),
+            start_day=num("SIM_START_DAY", -1, -1, 10**6, int))
         if problems:
             raise ConfigError("; ".join(problems))
         return cfg
@@ -127,7 +134,8 @@ class Config:
         return (f"topic={self.publish_topic} commands={self.command_topic or 'off'} "
                 f"autoplay={self.autoplay} seed={self.seed} vehicles={self.n_vehicles} "
                 f"chargers={self.n_chargers} cap={self.cap_kw} dt={self.dt_s}s "
-                f"tick={self.tick_real_s}s chaos={self.chaos_rate} protocol={self.security_protocol}")
+                f"tick={self.tick_real_s}s chaos={self.chaos_rate} protocol={self.security_protocol} "
+                f"loop={self.loop_nights}")
 
 
 # ---------------------------------------------------------------- transport
@@ -233,9 +241,30 @@ class Stats:
     commands_rejected: int = 0
 
 
-def build_sim(cfg: Config) -> DepotSimulator:
+# A fixed point in the past (2026-11-29 00:00 in India). The wall-clock based
+# start day and sequence base count up from here, so the numbers stay small.
+_ANCHOR = datetime(2026, 11, 28, 18, 30, tzinfo=timezone.utc).timestamp()
+
+
+def auto_start_day(now: Optional[float] = None) -> int:
+    """Which simulated day to start on when none is configured: one day per real
+    minute since the anchor. A restarted simulator therefore always begins on a
+    LATER day than any earlier run, so the pipeline's event-time clock never has
+    to go backwards (a night takes about 15 real minutes, a day passes per minute)."""
+    return max(0, int(((time.time() if now is None else now) - _ANCHOR) // 60))
+
+
+def auto_seq_base(now: Optional[float] = None) -> int:
+    """First message counter for a fresh process. Counters must never repeat across
+    restarts (the input checker drops repeats as duplicates), so start high:
+    100 per real second is faster than any run can use them."""
+    return max(0, int(((time.time() if now is None else now) - _ANCHOR))) * 100
+
+
+def build_sim(cfg: Config, day_offset: int = 0, seq_start: int = 0) -> DepotSimulator:
     kw = dict(seed=cfg.seed, n_vehicles=cfg.n_vehicles, n_chargers=cfg.n_chargers,
-              cap_kw=cfg.cap_kw, dt=cfg.dt_s, chaos_rate=cfg.chaos_rate, depot_id=cfg.depot_id)
+              cap_kw=cfg.cap_kw, dt=cfg.dt_s, chaos_rate=cfg.chaos_rate, depot_id=cfg.depot_id,
+              day_offset=day_offset, seq_start=seq_start)
     if cfg.autoplay:
         return demo_simulator(**kw)
     return DepotSimulator(**kw)
@@ -245,9 +274,14 @@ def run(cfg: Config, publisher: Publisher, commands: CommandSource,
         sim: Optional[DepotSimulator] = None,
         sleep: Callable[[float], None] = time.sleep,
         should_stop: Callable[[], bool] = lambda: False) -> Stats:
-    sim = sim or build_sim(cfg)
+    day = (cfg.start_day if cfg.start_day >= 0 else auto_start_day()) if cfg.loop_nights else max(cfg.start_day, 0)
+    seq0 = auto_seq_base() if cfg.loop_nights else 0
+    sim = sim or build_sim(cfg, day_offset=day, seq_start=seq0)
     stats = Stats()
+    nights = 1
     log.info("starting: %s", cfg.safe_summary())
+    if cfg.loop_nights:
+        log.info("looping nights: first night on simulated day %d", day)
     while not should_stop():
         for cmd in commands.poll():
             try:
@@ -265,9 +299,18 @@ def run(cfg: Config, publisher: Publisher, commands: CommandSource,
             log.info("step %d, %d messages, sim time %.2f h", stats.steps, stats.messages, sim.t / 3600.0)
         if cfg.max_steps and stats.steps >= cfg.max_steps:
             break
+        if cfg.loop_nights and sim.t > sim.last_departure() + cfg.loop_linger_min * 60.0:
+            # The night is over and everyone has left: begin the next one a day
+            # later. Message counters carry on, so nothing is mistaken for a repeat.
+            day += 1
+            nights += 1
+            seqs = sim._seq
+            sim = build_sim(cfg, day_offset=day, seq_start=seq0)
+            sim._seq = seqs
+            log.info("night %d begins (simulated day %d)", nights, day)
         sleep(cfg.tick_real_s)
     publisher.flush()
-    log.info("stopped after %d steps, %d messages", stats.steps, stats.messages)
+    log.info("stopped after %d steps, %d messages, %d night(s)", stats.steps, stats.messages, nights)
     return stats
 
 
